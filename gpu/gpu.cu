@@ -15,7 +15,8 @@
 //   - segmenty 0 i N-1 to brzegi: ich temperatura jest STALA przez cala symulacje
 //   - tekst po znaku # to komentarz, puste linie sa pomijane
 //
-// Program liczy to samo na CPU i na GPU, porownuje wyniki i podaje czasy.
+// Program liczy to samo na CPU i na GPU (wersja podstawowa i z Shared Memory),
+// porownuje wyniki i podaje czasy. Przed pomiarem GPU robi krotka rozgrzewke.
 
 #include <cstdio>
 #include <cstdlib>
@@ -41,6 +42,27 @@ __global__ void krok_gpu(const typ* we, typ* wy, int N)
 	int i = blockIdx.x * blockDim.x + threadIdx.x;
 	if (i > 0 && i < N - 1) {
 		wy[i] = typ(0.5) * (we[i - 1] + we[i + 1]);
+	}
+}
+
+// Wersja z pamiecia wspoldzielona (Shared Memory).
+// Blok wczytuje swoj fragment preta do __shared__ razem z marginesem (halo):
+// jeden element z lewej i jeden z prawej. Potem kazdy watek liczy nowa wartosc
+// z pamieci wspoldzielonej zamiast z globalnej. Kolejnosc dzialan jest taka sama
+// jak w krok_gpu, wiec wynik jest identyczny co do bitu.
+__global__ void krok_gpu_shared(const typ* we, typ* wy, int N)
+{
+	extern __shared__ typ s[];                    // blockDim.x + 2 elementow
+	int i = blockIdx.x * blockDim.x + threadIdx.x;
+	int l = threadIdx.x + 1;                      // indeks w s[] (s[0] = lewe halo)
+
+	if (i < N) s[l] = we[i];
+	if (threadIdx.x == 0 && i > 0) s[0] = we[i - 1];                       // lewe halo
+	if (threadIdx.x == blockDim.x - 1 && i + 1 < N) s[l + 1] = we[i + 1];  // prawe halo
+	__syncthreads();                              // caly fragment musi byc wczytany
+
+	if (i > 0 && i < N - 1) {
+		wy[i] = typ(0.5) * (s[l - 1] + s[l + 1]);
 	}
 }
 
@@ -119,9 +141,71 @@ bool wczytaj_plik(const char* nazwa, long long& N, std::vector<long long>& nr, s
 
 void drukuj(const char* etykieta, const std::vector<typ>& u)
 {
-	printf("%s:", etykieta);
+	printf("%-14s:", etykieta);
 	for (size_t i = 0; i < u.size(); i++) printf(" %5.1f", u[i]);
 	printf("\n");
+}
+
+// Symulacja na GPU wybranym kernelem. Najpierw krotka rozgrzewka (GPU startuje
+// ze stanu oszczedzania energii), potem pomiar. Zwraca czas [ms] bez kopiowania
+// danych, wynik koncowy trafia do 'wynik'.
+float symulacja_gpu(bool shared, const std::vector<typ>& start, int kroki,
+                    std::vector<typ>& wynik)
+{
+	int N = (int)start.size();
+	size_t bajty = (size_t)N * sizeof(typ);
+	typ *d_obecne, *d_nastepne;
+	CUDA_OK(cudaMalloc(&d_obecne, bajty));
+	CUDA_OK(cudaMalloc(&d_nastepne, bajty));
+
+	int watki = 256;                              // watki w bloku
+	int bloki = (N + watki - 1) / watki;          // tyle blokow, zeby pokryc caly pret
+	size_t shm = shared ? (watki + 2) * sizeof(typ) : 0;
+
+	cudaEvent_t e0, e1;
+	CUDA_OK(cudaEventCreate(&e0));
+	CUDA_OK(cudaEventCreate(&e1));
+	float ms = 0;
+
+	for (int przebieg = 0; przebieg < 2; przebieg++) {   // 0 = rozgrzewka, 1 = pomiar
+		int ile = (przebieg == 0) ? (kroki < 20 ? kroki : 20) : kroki;
+		// Do obu buforow, zeby brzegi mialy te sama wartosc po zamianie
+		CUDA_OK(cudaMemcpy(d_obecne, start.data(), bajty, cudaMemcpyHostToDevice));
+		CUDA_OK(cudaMemcpy(d_nastepne, start.data(), bajty, cudaMemcpyHostToDevice));
+
+		CUDA_OK(cudaEventRecord(e0));
+		for (int t = 0; t < ile; t++) {
+			if (shared) krok_gpu_shared<<<bloki, watki, shm>>>(d_obecne, d_nastepne, N);
+			else        krok_gpu<<<bloki, watki>>>(d_obecne, d_nastepne, N);
+			typ* tmp = d_obecne; d_obecne = d_nastepne; d_nastepne = tmp;   // zamiana buforow
+		}
+		CUDA_OK(cudaGetLastError());
+		CUDA_OK(cudaEventRecord(e1));
+		CUDA_OK(cudaEventSynchronize(e1));
+		CUDA_OK(cudaEventElapsedTime(&ms, e0, e1));
+	}
+
+	wynik.resize(N);
+	CUDA_OK(cudaMemcpy(wynik.data(), d_obecne, bajty, cudaMemcpyDeviceToHost));
+	cudaEventDestroy(e0);
+	cudaEventDestroy(e1);
+	cudaFree(d_obecne);
+	cudaFree(d_nastepne);
+	return ms;
+}
+
+double max_roznica(const std::vector<typ>& a, const std::vector<typ>& b)
+{
+	double m = 0;
+	for (size_t i = 0; i < a.size(); i++) m = fmax(m, fabs((double)a[i] - b[i]));
+	return m;
+}
+
+double suma(const std::vector<typ>& u)
+{
+	double s = 0;
+	for (size_t i = 0; i < u.size(); i++) s += u[i];
+	return s;
 }
 
 int main(int argc, char** argv)
@@ -162,63 +246,40 @@ int main(int argc, char** argv)
 	auto t1 = std::chrono::steady_clock::now();
 	double ms_cpu = std::chrono::duration<double, std::milli>(t1 - t0).count();
 
-	// ---------- GPU ----------
-	size_t bajty = (size_t)N * sizeof(typ);
-	typ *d_obecne, *d_nastepne;
-	CUDA_OK(cudaMalloc(&d_obecne, bajty));
-	CUDA_OK(cudaMalloc(&d_nastepne, bajty));
-	// Do obu buforow, zeby brzegi mialy te sama wartosc po zamianie
-	CUDA_OK(cudaMemcpy(d_obecne, start.data(), bajty, cudaMemcpyHostToDevice));
-	CUDA_OK(cudaMemcpy(d_nastepne, start.data(), bajty, cudaMemcpyHostToDevice));
-
-	int watki = 256;                              // watki w bloku
-	int bloki = (N + watki - 1) / watki;          // tyle blokow, zeby pokryc caly pret
-
-	cudaEvent_t e0, e1;
-	CUDA_OK(cudaEventCreate(&e0));
-	CUDA_OK(cudaEventCreate(&e1));
-
-	CUDA_OK(cudaEventRecord(e0));
-	for (int t = 0; t < kroki; t++) {
-		krok_gpu<<<bloki, watki>>>(d_obecne, d_nastepne, N);
-		typ* tmp = d_obecne; d_obecne = d_nastepne; d_nastepne = tmp;   // zamiana buforow
-	}
-	CUDA_OK(cudaGetLastError());
-	CUDA_OK(cudaEventRecord(e1));
-	CUDA_OK(cudaEventSynchronize(e1));
-	float ms_gpu = 0;
-	CUDA_OK(cudaEventElapsedTime(&ms_gpu, e0, e1));
-
-	std::vector<typ> wynik_gpu(N);
-	CUDA_OK(cudaMemcpy(wynik_gpu.data(), d_obecne, bajty, cudaMemcpyDeviceToHost));
+	// ---------- GPU: wersja podstawowa i z Shared Memory ----------
+	std::vector<typ> wynik_gpu, wynik_shared;
+	float ms_gpu    = symulacja_gpu(false, start, kroki, wynik_gpu);
+	float ms_shared = symulacja_gpu(true,  start, kroki, wynik_shared);
 
 	// ---------- porownanie ----------
-	double max_roznica = 0, suma_cpu = 0, suma_gpu = 0;
-	for (int i = 0; i < N; i++) {
-		max_roznica = fmax(max_roznica, fabs((double)wynik_cpu[i] - wynik_gpu[i]));
-		suma_cpu += wynik_cpu[i];
-		suma_gpu += wynik_gpu[i];
-	}
+	double roznica_gpu    = max_roznica(wynik_cpu, wynik_gpu);
+	double roznica_shared = max_roznica(wynik_cpu, wynik_shared);
+	bool zgodne = roznica_gpu < 1e-4 && roznica_shared < 1e-4;
 
 	// Minimalny ruch w pamieci na krok: odczyt N + zapis N elementow
-	double gbs = 2.0 * bajty * kroki / (ms_gpu / 1000.0) / 1e9;
+	size_t bajty = (size_t)N * sizeof(typ);
+	double gbs_gpu    = 2.0 * bajty * kroki / (ms_gpu / 1000.0) / 1e9;
+	double gbs_shared = 2.0 * bajty * kroki / (ms_shared / 1000.0) / 1e9;
 
 	printf("N = %d, kroki = %d\n", N, kroki);
-	printf("CPU: %10.2f ms\n", ms_cpu);
-	printf("GPU: %10.2f ms  (bez kopiowania danych, ~%.1f GB/s)\n", ms_gpu, gbs);
-	printf("przyspieszenie: %.1fx\n", ms_cpu / ms_gpu);
-	printf("suma CPU = %.4f, suma GPU = %.4f\n", suma_cpu, suma_gpu);
-	printf("max |CPU - GPU| = %g  ->  %s\n", max_roznica,
-	       max_roznica < 1e-4 ? "WYNIKI ZGODNE" : "WYNIKI ROZNE!");
+	printf("CPU:          %10.2f ms\n", ms_cpu);
+	printf("GPU:          %10.2f ms  (bez kopiowania danych, ~%.1f GB/s, %.1fx vs CPU)\n",
+	       ms_gpu, gbs_gpu, ms_cpu / ms_gpu);
+	printf("GPU shared:   %10.2f ms  (bez kopiowania danych, ~%.1f GB/s, %.1fx vs CPU)\n",
+	       ms_shared, gbs_shared, ms_cpu / ms_shared);
+	printf("shared vs podstawowa: %.2fx\n", ms_gpu / ms_shared);
+	printf("suma CPU = %.4f, suma GPU = %.4f, suma GPU shared = %.4f\n",
+	       suma(wynik_cpu), suma(wynik_gpu), suma(wynik_shared));
+	printf("max |CPU - GPU| = %g, max |CPU - GPU shared| = %g  ->  %s\n",
+	       roznica_gpu, roznica_shared, zgodne ? "WYNIKI ZGODNE" : "WYNIKI ROZNE!");
 
 	// Dla malego preta pokaz stan koncowy (do porownania z podgladem cpu/cpu.cpp)
 	if (N <= 32) {
 		printf("\nstan po %d krokach:\n", kroki);
 		drukuj("CPU", wynik_cpu);
 		drukuj("GPU", wynik_gpu);
+		drukuj("GPU shared", wynik_shared);
 	}
 
-	cudaFree(d_obecne);
-	cudaFree(d_nastepne);
-	return max_roznica < 1e-4 ? 0 : 1;
+	return zgodne ? 0 : 1;
 }
